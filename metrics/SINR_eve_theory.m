@@ -1,14 +1,22 @@
-% function calculate SINR of eve in therory 
-function sinr = SINR_eve_theory  ( cfg, k , F, W )
-    Fk = F(k , : )' * F (k, : ); 
-    Wk = W(k, : )' * W(k ,: ) ;
-    power_signal = real ( trace ( Fk * Wk ) ) ;
-    interference = 0 ; 
-    for j  = 1 : cfg. K
-        interference = interference + real ( trace ( Fk*W ( : , : , j ) ))  ;  
-    end 
+% function calculate SINR of eve in theory
+function sinr = SINR_eve_theory(cfg, k, F, W, B)
+    Fk = F(k, :)' * F(k, :);
+    power_signal = real(trace(Fk * W(:, :, k)));
 
-    sinr = power_signal/( interference + cfg.sigma_I2^2  + real (trace ( Fk * W ( : , : , cfg.K + 1 ))))     ;
+    interference = 0;
+    for j = 1:cfg.K
+        if j ~= k
+            interference = interference + real(trace(Fk * W(:, :, j)));
+        end
+    end
 
-end 
+    % optional artificial noise term if a dedicated noise beamformer is modeled
+    if size(W, 3) >= cfg.K + 1
+        noise_term = real(trace(Fk * W(:, :, cfg.K + 1)));
+    else
+        noise_term = 0;
+    end
+
+    sinr = power_signal / (interference + cfg.sigma_I2 + noise_term);
+end
 
