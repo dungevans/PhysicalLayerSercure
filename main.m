@@ -1,4 +1,4 @@
-%% MAIN.M - Test giải pháp Secure ISAC Beamforming (SDR)
+%% MAIN.M - Kiểm chứng toàn luồng giải pháp Secure ISAC Beamforming (SDR)
 clear; clc; close all;
 
 % 1. Thêm toàn bộ thư mục con vào đường dẫn
@@ -6,20 +6,19 @@ addpath(genpath(pwd));
 
 %% 2. Khởi tạo cấu hình và sinh kênh
 cfg = sim_config();
-rng(cfg.rng_seed); % Cố định seed từ cfg
+rng(cfg.rng_seed);
 
-% Sinh kênh từ cfg (chỉnh lại nếu generate_channel trả về struct hoặc ít biến hơn)
 [H, F, G] = generate_channel(cfg);
 
 %% 3. Giải bài toán tối ưu Beamforming bằng SDR
-fprintf('Đang giải bài toán SDR với Nt=%d, K=%d, J=%d, alpha=%.2f...\n', ...
-    cfg.Nt, cfg.K, cfg.J, cfg.alpha);
+fprintf('Đang giải bài toán SDR với Nt=%d, Nr=%d, K=%d, J=%d, T=%d, alpha=%.2f...\n', ...
+    cfg.Nt, cfg.Nr, cfg.K, cfg.J, cfg.T, cfg.alpha);
 
 tic;
-[w_opt, W_opt, W_AN, status] = solve_srd(...
+[w_opt, W_opt, W_AN, status] = solve_sdr(...
     H, F, ...
     cfg.gamma, cfg.rho, cfg.beta, ...
-    cfg.T, cfg.sigma_C2, cfg.sigma_I2, cfg.sigma_S2, cfg.alpha);
+    cfg.T, cfg.sigma_C2, cfg.sigma_J2, cfg.sigma_S2, cfg.alpha);
 elapsed_time = toc;
 
 fprintf('Trạng thái CVX : %s (Thời gian: %.2f giây)\n', status, elapsed_time);
@@ -28,50 +27,46 @@ if ~(strcmp(status, 'Solved') || strcmp(status, 'Inaccurate/Solved'))
     error('Bài toán không tìm được nghiệm khả thi (Infeasible/Failed).');
 end
 
-%% 4. Kiểm chứng kết quả nghiệm tối ưu
-W_sum      = sum(W_opt, 3) + W_AN;
-P_total    = real(trace(W_sum));
-P_total_dB = 10 * log10(P_total);
+%% 4. Mô phỏng truyền dẫn sóng mang gốc trên khối T ký hiệu
+S     = generate_symbols(cfg);
+B     = generate_artificial_noise(cfg, W_AN);
+X     = transmit_signal(cfg, w_opt, S, B);
 
-% Hạng hiệu dụng trung bình (Effective Rank - Công thức 11)
-eff_ranks = zeros(cfg.K, 1);
-for k = 1:cfg.K
-    Wk = 0.5 * (W_opt(:, :, k) + W_opt(:, :, k)');
-    eig_vals = real(eig(Wk));
-    eff_ranks(k) = sum(eig_vals) / max(eig_vals);
-end
-avg_eff_rank = mean(eff_ranks);
+Y_bob = receive_bob(cfg, X, H);
+R_eve = receive_eve(cfg, X, F);
+Z_rad = receive_radar(cfg, X, G); %#ok<NASGU>
 
-% SINR thực tế của Bob (dùng vector w_opt đã trích xuất)
-SINR_bob_dB = zeros(cfg.K, 1);
-for k = 1:cfg.K
-    hk      = H(k, :)';
-    sig_pow = abs(hk' * w_opt(:, k))^2;
-    int_pow = sum(abs(hk' * w_opt).^2) - sig_pow;
-    an_pow  = real(hk' * W_AN * hk);
-    SINR_bob_dB(k) = 10 * log10(sig_pow / (int_pow + an_pow + cfg.sigma_C2));
-end
+%% 5. Tính toán các chỉ số Lý thuyết & Mô phỏng
+% Tổng ma trận hiệp phương sai thực tế sau trích xuất vector rank-1 w_opt
+W_vec_sum = w_opt * w_opt' + W_AN;
 
-% SINR thực tế của Eve (tất cả cặp Eve i nghe lén Bob k)
-SINR_eve_dB = zeros(cfg.J, cfg.K);
-for i = 1:cfg.J
-    fi       = F(i, :)';
-    an_pow_e = real(fi' * W_AN * fi);
-    for k = 1:cfg.K
-        sig_pow_e = abs(fi' * w_opt(:, k))^2;
-        int_pow_e = sum(abs(fi' * w_opt).^2) - sig_pow_e;
-        SINR_eve_dB(i, k) = 10 * log10(sig_pow_e / (int_pow_e + an_pow_e + cfg.sigma_I2));
-    end
-end
+P_th_dB   = 10 * log10(real(trace(W_vec_sum)));
+P_sim_dB  = 10 * log10(mean(sum(abs(X).^2, 1)));
 
-% CRB Sensing thực tế
-CRB_actual_dB = 10 * log10((cfg.sigma_S2 / cfg.T) * real(trace(inv(W_sum))));
+avg_eff_rank = compute_eff_rank(W_opt);
 
-%% 5. In báo cáo kết quả
-fprintf('\n================ KẾT QUẢ KIỂM CHỨNG ================\n');
-fprintf('1. Tổng công suất phát      : %.4f (%.2f dB)\n', P_total, P_total_dB);
-fprintf('2. Average Effective Rank   : %.6f (Kỳ vọng ~ 1.000000)\n', avg_eff_rank);
-fprintf('3. SINR Bob nhỏ nhất        : %.2f dB (Yêu cầu >= %.2f dB)\n', min(SINR_bob_dB), cfg.gamma_dB);
-fprintf('4. SINR Eve lớn nhất        : %.2f dB (Yêu cầu <= %.2f dB)\n', max(SINR_eve_dB(:)), cfg.rho_dB);
-fprintf('5. CRB Sensing thực tế      : %.2f dB (Yêu cầu <= %.2f dB)\n', CRB_actual_dB, cfg.beta_dB);
-fprintf('====================================================\n');
+% SINR của Bob (dB)
+SINR_bob_th_dB  = 10 * log10(SINR_bob_theory(cfg, H, w_opt, W_AN));
+SINR_bob_sim_dB = 10 * log10(SINR_bob_sim(Y_bob, H, w_opt, S));
+
+% SINR của Eve (ma trận J x K, tính theo dB)
+SINR_eve_th_dB  = 10 * log10(SINR_eve_theory(cfg, F, w_opt, W_AN));
+SINR_eve_sim_dB = 10 * log10(SINR_eve_sim(R_eve, F, w_opt, S));
+
+% CRB Sensing (dB)
+[crb_th, crb_sim] = compute_crb(cfg, W_vec_sum, X);
+CRB_th_dB  = 10 * log10(crb_th);
+CRB_sim_dB = 10 * log10(crb_sim);
+
+%% 6. In báo cáo kết quả
+fprintf('\n======================== KẾT QUẢ KIỂM CHỨNG ========================\n');
+fprintf('1. Average Effective Rank   : %.6f (Kỳ vọng ~ 1.000000)\n', avg_eff_rank);
+fprintf('2. Tổng công suất phát      : Lý thuyết = %6.2f dB | Mô phỏng (T=%d) = %6.2f dB\n', ...
+    P_th_dB, cfg.T, P_sim_dB);
+fprintf('3. SINR Bob nhỏ nhất        : Lý thuyết = %6.2f dB | Mô phỏng (T=%d) = %6.2f dB (Yêu cầu >= %6.2f dB)\n', ...
+    min(SINR_bob_th_dB), cfg.T, min(SINR_bob_sim_dB), cfg.gamma_dB);
+fprintf('4. SINR Eve lớn nhất        : Lý thuyết = %6.2f dB | Mô phỏng (T=%d) = %6.2f dB (Yêu cầu <= %6.2f dB)\n', ...
+    max(SINR_eve_th_dB(:)), cfg.T, max(SINR_eve_sim_dB(:)), cfg.rho_dB);
+fprintf('5. CRB Sensing              : Lý thuyết = %6.2f dB | Mô phỏng (T=%d) = %6.2f dB (Yêu cầu <= %6.2f dB)\n', ...
+    CRB_th_dB, cfg.T, CRB_sim_dB, cfg.beta_dB);
+fprintf('====================================================================\n');
